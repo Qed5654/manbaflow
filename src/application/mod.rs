@@ -4,3 +4,4 @@ pub mod matcher;
 pub mod planner;
 pub mod scheduler;
 pub(crate) mod tracker;
+pub mod workbench;

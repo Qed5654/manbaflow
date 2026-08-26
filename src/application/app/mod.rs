@@ -20,7 +20,8 @@ use crate::executor::{ExecutionRequest, TerminalExecutor};
 use crate::ids::{new_id, normalize_capability, parse_capabilities};
 use crate::matcher::Matcher;
 use crate::planner::{
-    PlannerKind, generate_plan, generate_revision_plan, planner_prompt, validate_plan,
+    PlannerKind, draft_revision_prompt, generate_plan, generate_revision_plan, planner_prompt,
+    validate_plan,
 };
 use crate::scheduler::{reschedule, schedule};
 use crate::secretbox::SecretBox;
@@ -44,6 +45,7 @@ mod policy;
 mod repositories;
 mod setup;
 mod tracking;
+mod workbench;
 
 use self::authority::Permission;
 use self::policy::ensure_status;
@@ -500,6 +502,147 @@ impl RelayApp {
         Ok(request)
     }
 
+    /// 根据提出人的反馈重新生成尚未确认的方案。
+    ///
+    /// 继续使用原 Flow ID，使进度页、收藏链接和审计上下文保持稳定；新的完整方案
+    /// 仍由 Worker 生成并通过 `PlanGenerated` 落账，旧版本保留在 Ledger 中。
+    pub fn request_draft_replan(
+        &mut self,
+        flow_id: &str,
+        guidance: &str,
+        requester: &str,
+        planner: PlannerKind,
+    ) -> Result<PlanningRequest> {
+        if planner == PlannerKind::Local {
+            return Err(RelayError::Validation(
+                "控制面不执行方案生成，请选择 claude_code 或 codex".into(),
+            ));
+        }
+        let principal = self.state.principal(requester)?;
+        if principal.kind != PrincipalKind::Human {
+            return Err(RelayError::PermissionDenied(
+                "方案调整必须由需求提出人发起".into(),
+            ));
+        }
+        let requester_id = principal.id.clone();
+        let requester_name = principal.name.clone();
+        let flow = self.state.flow(flow_id)?.clone();
+        if flow.demand.requester != requester_id && flow.demand.requester != requester_name {
+            return Err(RelayError::PermissionDenied(format!(
+                "only demand requester {} can revise flow {}",
+                flow.demand.requester, flow.id
+            )));
+        }
+        if flow.status != FlowStatus::Draft {
+            return Err(RelayError::InvalidTransition(format!(
+                "flow {} is {:?}, expected draft",
+                flow.id, flow.status
+            )));
+        }
+        let guidance = guidance.trim();
+        if guidance.is_empty() || guidance.chars().count() > 4_000 {
+            return Err(RelayError::Validation(
+                "调整意见需要 1 到 4000 个字符".into(),
+            ));
+        }
+        if self.state.planning_requests.values().any(|request| {
+            request.flow_id == flow.id
+                && matches!(
+                    request.status,
+                    PlanningStatus::Queued | PlanningStatus::Claimed
+                )
+        }) {
+            return Err(RelayError::InvalidTransition(format!(
+                "flow {} already has an active planning request",
+                flow.id
+            )));
+        }
+
+        let request = PlanningRequest {
+            id: new_id("PLAN"),
+            flow_id: flow.id.clone(),
+            demand: flow.demand.clone(),
+            requester: requester_name.clone(),
+            repository_id: flow.repository_id.clone(),
+            planner: planner.to_string(),
+            prompt: draft_revision_prompt(&flow, guidance, &self.state)?,
+            status: PlanningStatus::Queued,
+            claimed_by: None,
+            claimed_at: None,
+            lease_expires_at: None,
+            attempt: 0,
+            error: None,
+            created_at: Utc::now(),
+            settled_at: None,
+        };
+        self.commit(
+            &requester_name,
+            vec![DomainEvent::PlanningRequested {
+                request: request.clone(),
+            }],
+        )?;
+        Ok(request)
+    }
+
+    /// 直接保存提出人编辑后的完整草稿，并重新执行匹配与排期。
+    pub fn revise_draft_plan(
+        &mut self,
+        flow_id: &str,
+        plan: PlanDraft,
+        requester: &str,
+    ) -> Result<Flow> {
+        let principal = self.state.principal(requester)?;
+        if principal.kind != PrincipalKind::Human {
+            return Err(RelayError::PermissionDenied(
+                "方案编辑必须由需求提出人完成".into(),
+            ));
+        }
+        let requester_id = principal.id.clone();
+        let requester_name = principal.name.clone();
+        let current = self.state.flow(flow_id)?.clone();
+        if current.demand.requester != requester_id && current.demand.requester != requester_name {
+            return Err(RelayError::PermissionDenied(format!(
+                "only demand requester {} can edit flow {}",
+                current.demand.requester, current.id
+            )));
+        }
+        if current.status != FlowStatus::Draft {
+            return Err(RelayError::InvalidTransition(format!(
+                "flow {} is {:?}, expected draft",
+                current.id, current.status
+            )));
+        }
+        if self.state.planning_requests.values().any(|request| {
+            request.flow_id == current.id
+                && matches!(
+                    request.status,
+                    PlanningStatus::Queued | PlanningStatus::Claimed
+                )
+        }) {
+            return Err(RelayError::InvalidTransition(format!(
+                "flow {} is being regenerated; wait for the new draft",
+                current.id
+            )));
+        }
+        let plan = validate_plan(plan)?;
+        let mut replacement = self.assemble_draft_flow(
+            plan,
+            current.demand.clone(),
+            current.id.clone(),
+            current.repository_id.clone(),
+            current.planner.clone(),
+            current.created_at,
+        )?;
+        Self::preserve_draft_task_ids(&current, &mut replacement);
+        self.commit(
+            &requester_name,
+            vec![DomainEvent::PlanGenerated {
+                flow: replacement.clone(),
+            }],
+        )?;
+        Ok(replacement)
+    }
+
     /// Worker 领取一条待拆解的请求。
     ///
     /// 只按执行器种类过滤，不区分 Worker 跑在哪台机器上——你的 Mac 和集群里的
@@ -569,14 +712,39 @@ impl RelayApp {
         }
         // 校验放在落库之前：Worker 那边跑的是模型，回传什么都有可能。
         let plan = validate_plan(plan)?;
-        let flow = self.land_plan(
-            plan,
-            request.demand.clone(),
-            request.flow_id.clone(),
-            request.repository_id.clone(),
-            request.planner.clone(),
-            &request.requester,
-        )?;
+        let flow = if let Some(current) = self.state.flows.get(&request.flow_id).cloned() {
+            if current.status != FlowStatus::Draft {
+                return Err(RelayError::InvalidTransition(format!(
+                    "flow {} is {:?}; only a draft can be regenerated",
+                    current.id, current.status
+                )));
+            }
+            let mut replacement = self.assemble_draft_flow(
+                plan,
+                request.demand.clone(),
+                request.flow_id.clone(),
+                request.repository_id.clone(),
+                request.planner.clone(),
+                current.created_at,
+            )?;
+            Self::preserve_draft_task_ids(&current, &mut replacement);
+            self.commit(
+                &worker_name,
+                vec![DomainEvent::PlanGenerated {
+                    flow: replacement.clone(),
+                }],
+            )?;
+            replacement
+        } else {
+            self.land_plan(
+                plan,
+                request.demand.clone(),
+                request.flow_id.clone(),
+                request.repository_id.clone(),
+                request.planner.clone(),
+                &request.requester,
+            )?
+        };
         self.commit(
             &worker_name,
             vec![DomainEvent::PlanningSettled {
@@ -727,28 +895,9 @@ impl RelayApp {
         planner: String,
         requester: &str,
     ) -> Result<Flow> {
-        let mut matcher = Matcher::new(&self.state);
-        let mut assignments = BTreeMap::new();
-        for task in &plan.tasks {
-            assignments.insert(task.key.clone(), matcher.match_task(task)?);
-        }
-        let scheduled = schedule(&plan.tasks, &assignments, &self.state)?;
         let now = Utc::now();
-        let flow = Flow {
-            repository_id: repository_id.clone(),
-            id: flow_id,
-            demand: demand.clone(),
-            prd: plan.prd,
-            tasks: scheduled.tasks,
-            status: FlowStatus::Draft,
-            planner,
-            p50_finish: scheduled.p50_finish,
-            p80_finish: scheduled.p80_finish,
-            critical_path: scheduled.critical_path,
-            created_at: now,
-            approved_at: None,
-            completed_at: None,
-        };
+        let flow =
+            self.assemble_draft_flow(plan, demand.clone(), flow_id, repository_id, planner, now)?;
         self.commit(
             requester,
             vec![
@@ -757,6 +906,65 @@ impl RelayApp {
             ],
         )?;
         Ok(flow)
+    }
+
+    fn assemble_draft_flow(
+        &self,
+        plan: PlanDraft,
+        demand: Demand,
+        flow_id: String,
+        repository_id: Option<String>,
+        planner: String,
+        created_at: DateTime<Utc>,
+    ) -> Result<Flow> {
+        let mut matcher = Matcher::new(&self.state);
+        let mut assignments = BTreeMap::new();
+        for task in &plan.tasks {
+            assignments.insert(task.key.clone(), matcher.match_task(task)?);
+        }
+        let scheduled = schedule(&plan.tasks, &assignments, &self.state)?;
+        Ok(Flow {
+            repository_id,
+            id: flow_id,
+            demand,
+            prd: plan.prd,
+            tasks: scheduled.tasks,
+            status: FlowStatus::Draft,
+            planner,
+            p50_finish: scheduled.p50_finish,
+            p80_finish: scheduled.p80_finish,
+            critical_path: scheduled.critical_path,
+            created_at,
+            approved_at: None,
+            completed_at: None,
+        })
+    }
+
+    fn preserve_draft_task_ids(current: &Flow, replacement: &mut Flow) {
+        let old_ids = current
+            .tasks
+            .iter()
+            .map(|task| (task.key.as_str(), task.id.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        let generated_to_preserved = replacement
+            .tasks
+            .iter()
+            .filter_map(|task| {
+                old_ids
+                    .get(task.key.as_str())
+                    .map(|old_id| (task.id.clone(), (*old_id).to_string()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        for task in &mut replacement.tasks {
+            if let Some(preserved) = generated_to_preserved.get(&task.id) {
+                task.id = preserved.clone();
+            }
+            for dependency in &mut task.depends_on {
+                if let Some(preserved) = generated_to_preserved.get(dependency) {
+                    *dependency = preserved.clone();
+                }
+            }
+        }
     }
 
     pub fn approve_flow(&mut self, flow_id: &str, approved_by: &str) -> Result<Flow> {
@@ -777,6 +985,18 @@ impl RelayApp {
             return Err(RelayError::InvalidTransition(format!(
                 "flow {} is {:?}, expected draft",
                 flow.id, flow.status
+            )));
+        }
+        if self.state.planning_requests.values().any(|request| {
+            request.flow_id == flow.id
+                && matches!(
+                    request.status,
+                    PlanningStatus::Queued | PlanningStatus::Claimed
+                )
+        }) {
+            return Err(RelayError::InvalidTransition(format!(
+                "flow {} is being regenerated; wait for the new draft",
+                flow.id
             )));
         }
         let mut events = vec![DomainEvent::FlowApproved {
@@ -1203,6 +1423,8 @@ impl RelayApp {
                     },
                     status: TaskStatus::Proposed,
                     blocker: None,
+                    review_feedback: None,
+                    revision_requested_at: None,
                     last_heartbeat: None,
                     evidence: Vec::new(),
                     external_artifacts: Vec::new(),
@@ -2117,14 +2339,25 @@ impl RelayApp {
         let (flow, task) = self.task_snapshot(task_id)?;
         ensure_status(&task, &[TaskStatus::InProgress])?;
         self.ensure_task_actor(&task, actor)?;
-        if task.evidence.is_empty()
+        let has_current_evidence = task.revision_requested_at.is_none_or(|revision_at| {
+            task.evidence
+                .iter()
+                .any(|evidence| evidence.created_at > revision_at)
+                || task
+                    .external_artifacts
+                    .iter()
+                    .any(|artifact| artifact.verified && artifact.synced_at > revision_at)
+        });
+        if (task.evidence.is_empty()
             && !task
                 .external_artifacts
                 .iter()
-                .any(|artifact| artifact.verified)
+                .any(|artifact| artifact.verified))
+            || !has_current_evidence
         {
             return Err(RelayError::Validation(
-                "attach evidence or sync a verified external artifact before submission".into(),
+                "attach new evidence or sync a newly verified external artifact before submission"
+                    .into(),
             ));
         }
         self.commit(
@@ -2133,6 +2366,50 @@ impl RelayApp {
                 flow_id: flow.id,
                 task_id: task.id.clone(),
                 submitted_by: actor.to_string(),
+                at: Utc::now(),
+            }],
+        )?;
+        Ok(self.state.find_task(&task.id)?.1.clone())
+    }
+
+    pub fn request_task_revision(
+        &mut self,
+        task_id: &str,
+        actor: &str,
+        feedback: &str,
+    ) -> Result<Task> {
+        let principal = self.state.principal(actor)?.clone();
+        if principal.kind != PrincipalKind::Human {
+            return Err(RelayError::PermissionDenied(
+                "task revision review requires a registered human".into(),
+            ));
+        }
+        let (flow, task) = self.task_snapshot(task_id)?;
+        if flow.demand.requester != principal.name && flow.demand.requester != principal.id {
+            return Err(RelayError::PermissionDenied(format!(
+                "only demand requester {} can request revisions for task {}",
+                flow.demand.requester, task.id
+            )));
+        }
+        ensure_status(&task, &[TaskStatus::Submitted])?;
+        let feedback = feedback.trim();
+        if feedback.is_empty()
+            || feedback.chars().count() > 2_000
+            || feedback
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+        {
+            return Err(RelayError::Validation(
+                "revision feedback must contain 1 to 2000 printable characters".into(),
+            ));
+        }
+        self.commit(
+            &principal.name,
+            vec![DomainEvent::TaskRevisionRequested {
+                flow_id: flow.id,
+                task_id: task.id.clone(),
+                requested_by: principal.name.clone(),
+                feedback: feedback.to_string(),
                 at: Utc::now(),
             }],
         )?;
@@ -2782,8 +3059,8 @@ mod tests {
     use super::*;
     use crate::domain::{
         AttentionSeverity, CapabilityPack, ExternalInteractionAction, FlowMessageKind, FuelBudget,
-        FuelUsage, NotificationConnector, NotificationStatus, RecoveryAction, ResourceClaim,
-        ResourceKind, ResourceLeaseStatus,
+        FuelUsage, NotificationConnector, NotificationStatus, PrdDraft, RecoveryAction,
+        ResourceClaim, ResourceKind, ResourceLeaseStatus,
     };
     use crate::notification::NotificationAttempt;
 
@@ -2822,6 +3099,413 @@ mod tests {
             forwarded_environment: Vec::new(),
         };
         validate_execution_sandbox_report(&process).unwrap();
+    }
+
+    #[tokio::test]
+    async fn draft_replanning_replaces_only_the_projection_and_keeps_approval_closed() {
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("draft-replanning");
+        let mut app = RelayApp::open(&data_dir).unwrap();
+        app.init_organization("Test Org", "admin").unwrap();
+        let team = app
+            .create_team(
+                "Delivery",
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                "admin",
+            )
+            .unwrap();
+        let requester = app
+            .register_principal(
+                "Demand Owner",
+                PrincipalKind::Human,
+                Some(&team.id),
+                None,
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let worker = app
+            .register_principal(
+                "Planning Worker",
+                PrincipalKind::Agent,
+                Some(&team.id),
+                Some(&requester.id),
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let original = app
+            .create_demand(
+                "Prepare the release plan",
+                &requester.name,
+                PlannerKind::Local,
+                directory.path(),
+                10,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let request = app
+            .request_draft_replan(
+                &original.id,
+                "Reduce the scope to one verifiable delivery",
+                &requester.id,
+                PlannerKind::Codex,
+            )
+            .unwrap();
+        assert_eq!(request.flow_id, original.id);
+        assert!(request.prompt.contains("Reduce the scope"));
+        assert!(app.approve_flow(&original.id, &requester.id).is_err());
+        assert!(
+            app.request_draft_replan(
+                &original.id,
+                "Start another revision",
+                &requester.id,
+                PlannerKind::Codex,
+            )
+            .is_err()
+        );
+        let workbench = app.workbench(&requester.id).unwrap();
+        assert!(
+            workbench
+                .items
+                .iter()
+                .any(|item| item.kind == crate::workbench::WorkbenchItemKind::Planning)
+        );
+        assert!(
+            workbench
+                .items
+                .iter()
+                .all(|item| item.kind != crate::workbench::WorkbenchItemKind::PlanApproval)
+        );
+
+        app.claim_planning_request(&request.id, &worker.id, 600)
+            .unwrap();
+        let replacement = app
+            .submit_planning_result(
+                &request.id,
+                PlanDraft {
+                    prd: PrdDraft {
+                        title: "Focused release".into(),
+                        summary: "Ship one measurable result.".into(),
+                        goals: vec!["Deliver the release".into()],
+                        non_goals: vec!["Unrelated cleanup".into()],
+                        acceptance_criteria: vec!["The result is reviewed".into()],
+                    },
+                    tasks: vec![TaskDraft {
+                        key: "ship-release".into(),
+                        title: "Ship the release".into(),
+                        description: "Implement and verify the scoped delivery.".into(),
+                        required_capabilities: vec!["delivery".into()],
+                        depends_on: Vec::new(),
+                        effort_hours: 4.0,
+                        requires_human: false,
+                        acceptance_criteria: vec!["Delivery evidence is attached".into()],
+                    }],
+                },
+                &worker.id,
+            )
+            .unwrap();
+        assert_eq!(replacement.id, original.id);
+        assert_eq!(replacement.created_at, original.created_at);
+        assert_eq!(replacement.prd.title, "Focused release");
+        assert_eq!(
+            app.state().planning_requests[&request.id].status,
+            PlanningStatus::Planned
+        );
+        assert!(
+            app.workbench(&requester.id)
+                .unwrap()
+                .items
+                .iter()
+                .any(|item| item.kind == crate::workbench::WorkbenchItemKind::PlanApproval)
+        );
+        app.approve_flow(&original.id, &requester.id).unwrap();
+        assert!(
+            app.request_draft_replan(&original.id, "Too late", &requester.id, PlannerKind::Codex,)
+                .is_err()
+        );
+
+        drop(app);
+        let replayed = RelayApp::open(&data_dir).unwrap();
+        assert_eq!(
+            replayed.state().flows[&original.id].prd.title,
+            "Focused release"
+        );
+        assert_eq!(
+            replayed.state().flows[&original.id].status,
+            FlowStatus::Approved
+        );
+    }
+
+    #[tokio::test]
+    async fn requester_can_edit_a_draft_without_changing_retained_task_ids() {
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("draft-editing");
+        let mut app = RelayApp::open(&data_dir).unwrap();
+        app.init_organization("Test Org", "admin").unwrap();
+        let team = app
+            .create_team(
+                "Delivery",
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                "admin",
+            )
+            .unwrap();
+        let requester = app
+            .register_principal(
+                "Demand Owner",
+                PrincipalKind::Human,
+                Some(&team.id),
+                None,
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let original = app
+            .create_demand(
+                "Prepare a release plan",
+                &requester.name,
+                PlannerKind::Local,
+                directory.path(),
+                10,
+                None,
+            )
+            .await
+            .unwrap();
+        let id_by_key = original
+            .tasks
+            .iter()
+            .map(|task| (task.key.clone(), task.id.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let key_by_id = original
+            .tasks
+            .iter()
+            .map(|task| (task.id.clone(), task.key.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let first_key = original.tasks[0].key.clone();
+        let mut plan = PlanDraft {
+            prd: original.prd.clone(),
+            tasks: original
+                .tasks
+                .iter()
+                .map(|task| TaskDraft {
+                    key: task.key.clone(),
+                    title: task.title.clone(),
+                    description: task.description.clone(),
+                    required_capabilities: task.required_capabilities.clone(),
+                    depends_on: task
+                        .depends_on
+                        .iter()
+                        .map(|dependency| key_by_id[dependency].clone())
+                        .collect(),
+                    effort_hours: task.estimate.effort_hours,
+                    requires_human: task.requires_human,
+                    acceptance_criteria: task.acceptance_criteria.clone(),
+                })
+                .collect(),
+        };
+        plan.prd.title = "Edited release plan".into();
+        plan.tasks[0].title = "Confirm the focused release scope".into();
+        plan.tasks.push(TaskDraft {
+            key: "publish-release".into(),
+            title: "Publish the release".into(),
+            description: "Publish the approved result and record evidence.".into(),
+            required_capabilities: vec!["delivery".into()],
+            depends_on: vec![first_key],
+            effort_hours: 2.0,
+            requires_human: false,
+            acceptance_criteria: vec!["Publication evidence is attached".into()],
+        });
+
+        let edited = app
+            .revise_draft_plan(&original.id, plan.clone(), &requester.id)
+            .unwrap();
+        assert_eq!(edited.prd.title, "Edited release plan");
+        for task in &edited.tasks {
+            if let Some(original_id) = id_by_key.get(&task.key) {
+                assert_eq!(&task.id, original_id);
+            }
+        }
+        assert!(!id_by_key.values().any(|id| {
+            edited
+                .tasks
+                .iter()
+                .find(|task| task.key == "publish-release")
+                .is_some_and(|task| &task.id == id)
+        }));
+
+        let mut invalid = plan;
+        invalid.tasks[1].key = invalid.tasks[0].key.clone();
+        assert!(
+            app.revise_draft_plan(&original.id, invalid, &requester.id)
+                .is_err()
+        );
+        app.approve_flow(&original.id, &requester.id).unwrap();
+        assert!(
+            app.revise_draft_plan(
+                &original.id,
+                PlanDraft {
+                    prd: edited.prd,
+                    tasks: Vec::new(),
+                },
+                &requester.id,
+            )
+            .is_err()
+        );
+
+        drop(app);
+        let replayed = RelayApp::open(&data_dir).unwrap();
+        assert_eq!(
+            replayed.state().flows[&original.id].prd.title,
+            "Edited release plan"
+        );
+    }
+
+    #[tokio::test]
+    async fn requester_revision_feedback_requires_fresh_delivery_evidence() {
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("delivery-revision");
+        let mut app = RelayApp::open(&data_dir).unwrap();
+        app.init_organization("Test Org", "admin").unwrap();
+        let team = app
+            .create_team(
+                "Delivery",
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                "admin",
+            )
+            .unwrap();
+        let requester = app
+            .register_principal(
+                "Demand Owner",
+                PrincipalKind::Human,
+                Some(&team.id),
+                None,
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let flow = app
+            .create_demand(
+                "Prepare a release plan",
+                &requester.name,
+                PlannerKind::Local,
+                directory.path(),
+                10,
+                None,
+            )
+            .await
+            .unwrap();
+        app.approve_flow(&flow.id, &requester.id).unwrap();
+        let task = flow.tasks[0].clone();
+        app.accept_task(&task.id, &requester.id).unwrap();
+        app.start_task(&task.id, &requester.id).unwrap();
+        app.add_evidence(
+            &task.id,
+            &requester.id,
+            "document",
+            "https://example.test/first",
+            "First draft",
+        )
+        .unwrap();
+        app.submit_task(&task.id, &requester.id).unwrap();
+        assert!(
+            app.workbench(&requester.id)
+                .unwrap()
+                .items
+                .iter()
+                .find(|item| item.task.as_ref().is_some_and(|item| item.id == task.id))
+                .is_some_and(|item| item.actions.iter().any(|action| {
+                    action.kind == crate::workbench::WorkbenchActionKind::RequestTaskRevision
+                }))
+        );
+
+        let revised = app
+            .request_task_revision(
+                &task.id,
+                &requester.id,
+                "补充失败场景，并附上新的验证结果。",
+            )
+            .unwrap();
+        assert_eq!(revised.status, TaskStatus::InProgress);
+        assert_eq!(
+            revised.review_feedback.as_deref(),
+            Some("补充失败场景，并附上新的验证结果。")
+        );
+        assert!(app.submit_task(&task.id, &requester.id).is_err());
+        app.add_evidence(
+            &task.id,
+            &requester.id,
+            "test_report",
+            "https://example.test/revised",
+            "Failure scenarios verified",
+        )
+        .unwrap();
+        app.submit_task(&task.id, &requester.id).unwrap();
+        app.complete_task(&task.id, &requester.id).unwrap();
+
+        drop(app);
+        let replayed = RelayApp::open(&data_dir).unwrap();
+        let task = replayed.state().find_task(&task.id).unwrap().1;
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert!(task.revision_requested_at.is_some());
+        assert!(task.review_feedback.is_some());
+    }
+
+    #[test]
+    fn readiness_reports_only_configuration_the_control_plane_can_prove() {
+        let directory = tempdir().unwrap();
+        let mut app = RelayApp::open(directory.path()).unwrap();
+        app.init_organization("Test Org", "admin").unwrap();
+        let team = app.create_team("Delivery", "delivery", "admin").unwrap();
+        let human = app
+            .register_principal(
+                "Owner",
+                PrincipalKind::Human,
+                Some(&team.id),
+                None,
+                "delivery",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let agent = app
+            .register_principal(
+                "Worker",
+                PrincipalKind::Agent,
+                Some(&team.id),
+                Some(&human.id),
+                "delivery",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let initial = app.setup_readiness(&human.id).unwrap();
+        assert_eq!(initial.active_agent_count, 1);
+        assert_eq!(initial.credentialed_agent_count, 0);
+        assert_eq!(initial.active_repository_count, 0);
+        assert!(!initial.model_provider_configured);
+
+        app.issue_api_credential(&agent.id, "worker", &human.id)
+            .unwrap();
+        app.register_repository("web", "acme/web", "main", &human.id)
+            .unwrap();
+        app.set_provider_credential(&human.id, "openai", None, None, "test-secret")
+            .unwrap();
+        let configured = app.setup_readiness(&human.id).unwrap();
+        assert_eq!(configured.credentialed_agent_count, 1);
+        assert_eq!(configured.active_repository_count, 1);
+        assert!(configured.model_provider_configured);
     }
 
     #[tokio::test]

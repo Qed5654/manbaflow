@@ -253,6 +253,13 @@ pub enum DomainEvent {
         submitted_by: String,
         at: DateTime<Utc>,
     },
+    TaskRevisionRequested {
+        flow_id: String,
+        task_id: String,
+        requested_by: String,
+        feedback: String,
+        at: DateTime<Utc>,
+    },
     TaskCompleted {
         flow_id: String,
         task_id: String,
@@ -524,6 +531,7 @@ impl DomainEvent {
             Self::ExternalDeliveryProcessed { .. } => "external.delivery_processed",
             Self::ExternalInteractionProcessed { .. } => "external_interaction.processed",
             Self::TaskSubmitted { .. } => "task.submitted",
+            Self::TaskRevisionRequested { .. } => "task.revision_requested",
             Self::TaskCompleted { .. } => "task.completed",
             Self::TrackingAttentionRaised { .. } => "tracking.attention_raised",
             Self::TrackingAttentionResolved { .. } => "tracking.attention_resolved",
@@ -605,6 +613,7 @@ impl DomainEvent {
             | Self::EvidenceAdded { flow_id, .. }
             | Self::ExternalArtifactSynced { flow_id, .. }
             | Self::TaskSubmitted { flow_id, .. }
+            | Self::TaskRevisionRequested { flow_id, .. }
             | Self::TaskCompleted { flow_id, .. }
             | Self::TrackingAttentionResolved { flow_id, .. }
             | Self::TrackingEscalationAcknowledged { flow_id, .. }

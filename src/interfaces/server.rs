@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router, middleware};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ use crate::notification::NotificationDispatchSummary;
 use crate::office::OfficeBridge;
 use crate::planner::PlannerKind;
 use crate::tenant::{TenantCatalog, database_url_from_env};
+use crate::workbench::{FlowDeliverySnapshot, IdentityContext, SetupReadiness, WorkbenchSnapshot};
 
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
@@ -361,6 +362,20 @@ struct FailPlanningInput {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReplanDraftInput {
+    guidance: String,
+    #[serde(default = "default_planner_kind")]
+    planner: PlannerKind,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateDraftPlanInput {
+    plan: crate::domain::PlanDraft,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HeartbeatInput {
     #[serde(default)]
     note: Option<String>,
@@ -378,6 +393,12 @@ struct EvidenceInput {
     kind: String,
     uri: String,
     summary: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestRevisionInput {
+    feedback: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -897,6 +918,7 @@ fn router_with_identity(app: Arc<Mutex<RelayApp>>, integrations: ServerIntegrati
         .route("/", get(root))
         .route("/console", get(crate::console::index))
         .route("/console/assets/app.js", get(crate::console::script))
+        .route("/console/assets/app.css", get(crate::console::stylesheet))
         // Console 是单页应用，路由在浏览器里：/console/repositories 这类地址
         // 直接刷新时服务端必须回同一个 index.html，否则就是 404。
         .route("/console/{*path}", get(crate::console::index))
@@ -933,6 +955,8 @@ fn router_with_identity(app: Arc<Mutex<RelayApp>>, integrations: ServerIntegrati
         .route("/metrics", get(metrics))
         .route("/api/v1/auth/methods", get(auth_methods))
         .route("/api/v1/me", get(me))
+        .route("/api/v1/me/context", get(me_context))
+        .route("/api/v1/me/readiness", get(setup_readiness))
         .route("/api/v1/organization", get(organization))
         .route("/api/v1/teams", get(teams).post(create_team))
         .route(
@@ -981,6 +1005,7 @@ fn router_with_identity(app: Arc<Mutex<RelayApp>>, integrations: ServerIntegrati
         .route("/api/v1/me/time-off", post(add_my_time_off))
         .route("/api/v1/me/time-off/{id}/cancel", post(cancel_my_time_off))
         .route("/api/v1/dashboard", get(dashboard))
+        .route("/api/v1/workbench", get(workbench))
         .route("/api/v1/inbox", get(inbox))
         .route("/api/v1/messages", get(message_inbox))
         .route(
@@ -1001,6 +1026,9 @@ fn router_with_identity(app: Arc<Mutex<RelayApp>>, integrations: ServerIntegrati
         .route("/api/v1/flows", get(flows))
         .route("/api/v1/flows/{id}", get(flow_detail))
         .route("/api/v1/flows/{id}/approve", post(approve_flow))
+        .route("/api/v1/flows/{id}/draft", put(update_draft_plan))
+        .route("/api/v1/flows/{id}/replan", post(replan_draft))
+        .route("/api/v1/flows/{id}/deliveries", get(flow_deliveries))
         .route(
             "/api/v1/flows/{id}/messages",
             get(flow_messages).post(post_message),
@@ -1082,6 +1110,10 @@ fn router_with_identity(app: Arc<Mutex<RelayApp>>, integrations: ServerIntegrati
         )
         .route("/api/v1/flight-leases/{id}/recover", post(recover_flight))
         .route("/api/v1/tasks/{id}/submit", post(submit_task))
+        .route(
+            "/api/v1/tasks/{id}/request-revision",
+            post(request_task_revision),
+        )
         .route("/api/v1/tasks/{id}/complete", post(complete_task))
         .route("/api/v1/connectors/gitlab/webhook", post(gitlab_webhook))
         .route("/api/v1/connectors/interactions", post(bridge_interaction))
@@ -1890,6 +1922,15 @@ async fn me(State(state): State<ApiState>, headers: HeaderMap) -> ApiResult<Json
     Ok(Json(authenticate(&app, &headers)?))
 }
 
+async fn me_context(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<IdentityContext>> {
+    let app = state.app.lock().await;
+    let principal = authenticate(&app, &headers)?;
+    Ok(Json(app.identity_context(&principal.id)?))
+}
+
 async fn organization(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -2126,19 +2167,53 @@ async fn flow_detail(
 ) -> ApiResult<Json<Flow>> {
     let app = state.app.lock().await;
     let principal = authenticate(&app, &headers)?;
-    // 借看板的权限判定：能看看板就能看方案，两者是同一层可见性。
-    app.admin_dashboard(&principal.id)?;
+    app.authorize_flow_read(&id, &principal.id)?;
     Ok(Json(app.state().flow(&id)?.clone()))
 }
 
 async fn flows(State(state): State<ApiState>, headers: HeaderMap) -> ApiResult<Json<Vec<Flow>>> {
     let app = state.app.lock().await;
     let principal = authenticate(&app, &headers)?;
-    app.admin_dashboard(&principal.id)?;
-    let mut flows: Vec<Flow> = app.state().flows.values().cloned().collect();
-    flows.sort_by_key(|flow| flow.created_at);
-    flows.reverse();
+    let flows = app
+        .visible_flows(&principal.id)?
+        .into_iter()
+        .cloned()
+        .collect();
     Ok(Json(flows))
+}
+
+async fn replan_draft(
+    State(state): State<ApiState>,
+    Path(flow_id): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<ReplanDraftInput>,
+) -> ApiResult<Json<crate::domain::PlanningRequest>> {
+    mutate(&state, &headers, |app, actor| {
+        app.request_draft_replan(&flow_id, &input.guidance, actor, input.planner)
+    })
+    .await
+}
+
+async fn update_draft_plan(
+    State(state): State<ApiState>,
+    Path(flow_id): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<UpdateDraftPlanInput>,
+) -> ApiResult<Json<Flow>> {
+    mutate(&state, &headers, |app, actor| {
+        app.revise_draft_plan(&flow_id, input.plan.clone(), actor)
+    })
+    .await
+}
+
+async fn flow_deliveries(
+    State(state): State<ApiState>,
+    Path(flow_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<FlowDeliverySnapshot>> {
+    let app = state.app.lock().await;
+    let principal = authenticate(&app, &headers)?;
+    Ok(Json(app.flow_delivery_snapshot(&flow_id, &principal.id)?))
 }
 
 async fn planning_requests(
@@ -2146,8 +2221,19 @@ async fn planning_requests(
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<crate::domain::PlanningRequest>>> {
     let app = state.app.lock().await;
-    authenticate(&app, &headers)?;
-    Ok(Json(app.planning_requests()))
+    let principal = authenticate(&app, &headers)?;
+    let context = app.identity_context(&principal.id)?;
+    let requests = app
+        .planning_requests()
+        .into_iter()
+        .filter(|request| {
+            principal.kind == PrincipalKind::Agent
+                || context.capabilities.can_view_all_flows
+                || request.requester == principal.id
+                || request.requester == principal.name
+        })
+        .collect();
+    Ok(Json(requests))
 }
 
 /// Worker 领取一条拆解请求。
@@ -2323,6 +2409,24 @@ async fn dashboard(
     let app = state.app.lock().await;
     let principal = authenticate(&app, &headers)?;
     Ok(Json(app.admin_dashboard(&principal.id)?))
+}
+
+async fn workbench(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<WorkbenchSnapshot>> {
+    let app = state.app.lock().await;
+    let principal = authenticate(&app, &headers)?;
+    Ok(Json(app.workbench(&principal.id)?))
+}
+
+async fn setup_readiness(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<SetupReadiness>> {
+    let app = state.app.lock().await;
+    let principal = authenticate(&app, &headers)?;
+    Ok(Json(app.setup_readiness(&principal.id)?))
 }
 
 async fn inbox(
@@ -3085,6 +3189,18 @@ async fn complete_task(
     .await
 }
 
+async fn request_task_revision(
+    State(state): State<ApiState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<RequestRevisionInput>,
+) -> ApiResult<Json<Task>> {
+    mutate(&state, &headers, |app, actor| {
+        app.request_task_revision(&task_id, actor, &input.feedback)
+    })
+    .await
+}
+
 async fn ack_escalation(
     State(state): State<ApiState>,
     Path(escalation_id): Path<String>,
@@ -3634,6 +3750,7 @@ mod tests {
         let page_html = String::from_utf8_lossy(&body);
         // 断言 SPA 的挂载点与入口脚本，不断言具体文案——前端产物是构建出来的。
         assert!(page_html.contains("/console/assets/app.js"));
+        assert!(page_html.contains("/console/assets/app.css"));
         assert!(page_html.contains("id=\"root\""));
 
         let script = service
@@ -3649,6 +3766,27 @@ mod tests {
         assert_eq!(
             script.headers()[header::CONTENT_TYPE],
             "text/javascript; charset=utf-8"
+        );
+
+        let stylesheet = router(
+            Arc::new(Mutex::new(
+                RelayApp::open(directory.path().join("css-data")).unwrap(),
+            )),
+            None,
+            InteractionWebhookAuth::default(),
+        )
+        .oneshot(
+            Request::builder()
+                .uri("/console/assets/app.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stylesheet.status(), StatusCode::OK);
+        assert_eq!(
+            stylesheet.headers()[header::CONTENT_TYPE],
+            "text/css; charset=utf-8"
         );
     }
 
@@ -3787,6 +3925,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(organization.status(), StatusCode::OK);
+        let member_context = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                "/api/v1/me/context",
+                &member_token.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(member_context.status(), StatusCode::OK);
+        let body = to_bytes(member_context.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let context: crate::workbench::IdentityContext = serde_json::from_slice(&body).unwrap();
+        assert_eq!(context.roles, vec![OrganizationRole::Member]);
+        assert!(!context.capabilities.can_create_demand);
+        assert!(!context.capabilities.can_view_all_flows);
+        assert!(!context.capabilities.can_manage_system);
         let denied = service
             .clone()
             .oneshot(authenticated_json_request(
@@ -3813,6 +3969,23 @@ mod tests {
         let body = to_bytes(granted.into_body(), usize::MAX).await.unwrap();
         let binding: RoleBinding = serde_json::from_slice(&body).unwrap();
         assert_eq!(binding.role, OrganizationRole::Manager);
+
+        let manager_context = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                "/api/v1/me/context",
+                &member_token.token,
+            ))
+            .await
+            .unwrap();
+        let body = to_bytes(manager_context.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let context: crate::workbench::IdentityContext = serde_json::from_slice(&body).unwrap();
+        assert!(context.capabilities.can_create_demand);
+        assert!(context.capabilities.can_view_all_flows);
+        assert!(!context.capabilities.can_manage_system);
 
         let created = service
             .clone()
@@ -3841,6 +4014,23 @@ mod tests {
                 .contains_key(&request.id)
         );
 
+        let workbench = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                "/api/v1/workbench",
+                &member_token.token,
+            ))
+            .await
+            .unwrap();
+        let body = to_bytes(workbench.into_body(), usize::MAX).await.unwrap();
+        let workbench: crate::workbench::WorkbenchSnapshot = serde_json::from_slice(&body).unwrap();
+        assert_eq!(workbench.items.len(), 1);
+        assert_eq!(
+            workbench.items[0].kind,
+            crate::workbench::WorkbenchItemKind::Planning
+        );
+
         // 显式要求控制面拆解要被挡下，光靠界面不给选是不够的。
         let refused = service
             .clone()
@@ -3863,6 +4053,333 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dashboard.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn draft_replanning_deliveries_and_readiness_are_scoped_to_the_authenticated_user() {
+        let directory = tempdir().unwrap();
+        let mut app = RelayApp::open(directory.path().join("data")).unwrap();
+        app.init_organization("Test Org", "admin").unwrap();
+        let team = app
+            .create_team(
+                "Delivery",
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                "admin",
+            )
+            .unwrap();
+        let requester = app
+            .register_principal(
+                "Demand Owner",
+                PrincipalKind::Human,
+                Some(&team.id),
+                None,
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let worker = app
+            .register_principal(
+                "Worker",
+                PrincipalKind::Agent,
+                Some(&team.id),
+                Some(&requester.id),
+                "delivery",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let flow = app
+            .create_demand(
+                "Prepare a release plan",
+                &requester.name,
+                PlannerKind::Local,
+                directory.path(),
+                10,
+                None,
+            )
+            .await
+            .unwrap();
+        // 方案生成后再加入，确保这个用户没有被调度器分配到任何任务。
+        let outsider_team = app.create_team("Legal", "legal", "admin").unwrap();
+        let outsider = app
+            .register_principal(
+                "Outsider",
+                PrincipalKind::Human,
+                Some(&outsider_team.id),
+                None,
+                "legal",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let requester_token = app
+            .issue_api_credential(&requester.id, "requester", "admin")
+            .unwrap();
+        let worker_token = app
+            .issue_api_credential(&worker.id, "worker", "admin")
+            .unwrap();
+        let outsider_token = app
+            .issue_api_credential(&outsider.id, "outsider", "admin")
+            .unwrap();
+        let service = router(
+            Arc::new(Mutex::new(app)),
+            None,
+            InteractionWebhookAuth::default(),
+        );
+
+        let readiness = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                "/api/v1/me/readiness",
+                &requester_token.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(readiness.status(), StatusCode::OK);
+        let body = to_bytes(readiness.into_body(), usize::MAX).await.unwrap();
+        let readiness: SetupReadiness = serde_json::from_slice(&body).unwrap();
+        assert_eq!(readiness.active_agent_count, 1);
+        assert_eq!(readiness.credentialed_agent_count, 1);
+
+        let denied_edit = service
+            .clone()
+            .oneshot(authenticated_json_request(
+                "PUT",
+                &format!("/api/v1/flows/{}/draft", flow.id),
+                &outsider_token.token,
+                json!({
+                    "plan": {
+                        "prd": {
+                            "title": "Edited release plan",
+                            "summary": "A focused release.",
+                            "goals": ["Ship"],
+                            "non_goals": [],
+                            "acceptance_criteria": ["Reviewed"]
+                        },
+                        "tasks": [{
+                            "key": "ship-release",
+                            "title": "Ship release",
+                            "description": "Ship and verify the release.",
+                            "required_capabilities": ["delivery"],
+                            "depends_on": [],
+                            "effort_hours": 2.0,
+                            "requires_human": false,
+                            "acceptance_criteria": ["Evidence is attached"]
+                        }]
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied_edit.status(), StatusCode::FORBIDDEN);
+        let edited = service
+            .clone()
+            .oneshot(authenticated_json_request(
+                "PUT",
+                &format!("/api/v1/flows/{}/draft", flow.id),
+                &requester_token.token,
+                json!({
+                    "plan": {
+                        "prd": {
+                            "title": "Edited release plan",
+                            "summary": "A focused release.",
+                            "goals": ["Ship"],
+                            "non_goals": [],
+                            "acceptance_criteria": ["Reviewed"]
+                        },
+                        "tasks": [{
+                            "key": "ship-release",
+                            "title": "Ship release",
+                            "description": "Ship and verify the release.",
+                            "required_capabilities": ["delivery"],
+                            "depends_on": [],
+                            "effort_hours": 2.0,
+                            "requires_human": false,
+                            "acceptance_criteria": ["Evidence is attached"]
+                        }]
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(edited.status(), StatusCode::OK);
+        let body = to_bytes(edited.into_body(), usize::MAX).await.unwrap();
+        let edited: Flow = serde_json::from_slice(&body).unwrap();
+        assert_eq!(edited.prd.title, "Edited release plan");
+
+        let deliveries = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                &format!("/api/v1/flows/{}/deliveries", flow.id),
+                &requester_token.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(deliveries.status(), StatusCode::OK);
+        let body = to_bytes(deliveries.into_body(), usize::MAX).await.unwrap();
+        let deliveries: FlowDeliverySnapshot = serde_json::from_slice(&body).unwrap();
+        assert!(deliveries.flights.is_empty());
+        let denied_deliveries = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                &format!("/api/v1/flows/{}/deliveries", flow.id),
+                &outsider_token.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied_deliveries.status(), StatusCode::FORBIDDEN);
+
+        let denied_replan = service
+            .clone()
+            .oneshot(authenticated_json_request(
+                "POST",
+                &format!("/api/v1/flows/{}/replan", flow.id),
+                &outsider_token.token,
+                json!({"guidance": "Change the scope", "planner": "codex"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied_replan.status(), StatusCode::FORBIDDEN);
+        let replan = service
+            .clone()
+            .oneshot(authenticated_json_request(
+                "POST",
+                &format!("/api/v1/flows/{}/replan", flow.id),
+                &requester_token.token,
+                json!({"guidance": "Reduce the scope", "planner": "codex"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replan.status(), StatusCode::OK);
+        let body = to_bytes(replan.into_body(), usize::MAX).await.unwrap();
+        let request: crate::domain::PlanningRequest = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request.flow_id, flow.id);
+
+        let blocked_approval = service
+            .clone()
+            .oneshot(authenticated_request(
+                "POST",
+                &format!("/api/v1/flows/{}/approve", flow.id),
+                &requester_token.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocked_approval.status(), StatusCode::CONFLICT);
+        let duplicate = service
+            .clone()
+            .oneshot(authenticated_json_request(
+                "POST",
+                &format!("/api/v1/flows/{}/replan", flow.id),
+                &requester_token.token,
+                json!({"guidance": "Try again", "planner": "codex"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+
+        let worker_can_still_authenticate = service
+            .oneshot(authenticated_request(
+                "GET",
+                "/api/v1/planning-requests",
+                &worker_token.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(worker_can_still_authenticate.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn requester_can_return_a_submitted_delivery_through_http() {
+        let directory = tempdir().unwrap();
+        let mut app = RelayApp::open(directory.path().join("data")).unwrap();
+        app.init_organization("Test Org", "admin").unwrap();
+        let team = app
+            .create_team(
+                "Delivery",
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                "admin",
+            )
+            .unwrap();
+        let requester = app
+            .register_principal(
+                "Demand Owner",
+                PrincipalKind::Human,
+                Some(&team.id),
+                None,
+                "product,planning,documentation,analysis,coordination,review,delivery",
+                100,
+                None,
+                "admin",
+            )
+            .unwrap();
+        let flow = app
+            .create_demand(
+                "Prepare a release plan",
+                &requester.name,
+                PlannerKind::Local,
+                directory.path(),
+                10,
+                None,
+            )
+            .await
+            .unwrap();
+        app.approve_flow(&flow.id, &requester.id).unwrap();
+        let task = flow.tasks[0].clone();
+        app.accept_task(&task.id, &requester.id).unwrap();
+        app.start_task(&task.id, &requester.id).unwrap();
+        app.add_evidence(
+            &task.id,
+            &requester.id,
+            "document",
+            "https://example.test/delivery",
+            "Initial delivery",
+        )
+        .unwrap();
+        app.submit_task(&task.id, &requester.id).unwrap();
+        let token = app
+            .issue_api_credential(&requester.id, "requester", "admin")
+            .unwrap();
+        let service = router(
+            Arc::new(Mutex::new(app)),
+            None,
+            InteractionWebhookAuth::default(),
+        );
+
+        let returned = service
+            .clone()
+            .oneshot(authenticated_json_request(
+                "POST",
+                &format!("/api/v1/tasks/{}/request-revision", task.id),
+                &token.token,
+                json!({"feedback": "Add failure-case evidence"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(returned.status(), StatusCode::OK);
+        let body = to_bytes(returned.into_body(), usize::MAX).await.unwrap();
+        let returned: Task = serde_json::from_slice(&body).unwrap();
+        assert_eq!(returned.status, crate::domain::TaskStatus::InProgress);
+        assert_eq!(
+            returned.review_feedback.as_deref(),
+            Some("Add failure-case evidence")
+        );
+
+        let stale_retry = service
+            .oneshot(authenticated_request(
+                "POST",
+                &format!("/api/v1/tasks/{}/submit", task.id),
+                &token.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stale_retry.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -4082,6 +4599,77 @@ mod tests {
             .unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
+        let context = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                "/api/v1/me/context",
+                &issued.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(context.status(), StatusCode::OK);
+        let body = to_bytes(context.into_body(), usize::MAX).await.unwrap();
+        let context: crate::workbench::IdentityContext = serde_json::from_slice(&body).unwrap();
+        assert!(context.capabilities.can_create_demand);
+        assert!(context.capabilities.can_manage_system);
+
+        let requester_flow = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                &format!("/api/v1/flows/{}", flow.id),
+                &issued.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(requester_flow.status(), StatusCode::OK);
+        let unrelated_flow = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                &format!("/api/v1/flows/{}", flow.id),
+                &observer_token.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unrelated_flow.status(), StatusCode::FORBIDDEN);
+
+        let workbench = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                "/api/v1/workbench",
+                &issued.token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(workbench.status(), StatusCode::OK);
+        let body = to_bytes(workbench.into_body(), usize::MAX).await.unwrap();
+        let workbench: crate::workbench::WorkbenchSnapshot = serde_json::from_slice(&body).unwrap();
+        assert_eq!(workbench.counts.tasks, 3);
+        assert!(workbench.items.iter().all(|item| {
+            item.actions
+                .iter()
+                .any(|action| action.kind == crate::workbench::WorkbenchActionKind::AcceptTask)
+        }));
+
+        let observer_workbench = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                "/api/v1/workbench",
+                &observer_token.token,
+            ))
+            .await
+            .unwrap();
+        let body = to_bytes(observer_workbench.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let observer_workbench: crate::workbench::WorkbenchSnapshot =
+            serde_json::from_slice(&body).unwrap();
+        assert!(observer_workbench.items.is_empty());
+
         let inbox = service
             .clone()
             .oneshot(authenticated_request("GET", "/api/v1/inbox", &issued.token))
@@ -4219,6 +4807,26 @@ mod tests {
         let messages: Vec<MessageInboxItem> = serde_json::from_slice(&body).unwrap();
         assert_eq!(messages.len(), 1);
         assert!(messages[0].needs_acknowledgement());
+
+        let observer_workbench = service
+            .clone()
+            .oneshot(authenticated_request(
+                "GET",
+                "/api/v1/workbench",
+                &observer_token.token,
+            ))
+            .await
+            .unwrap();
+        let body = to_bytes(observer_workbench.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let observer_workbench: crate::workbench::WorkbenchSnapshot =
+            serde_json::from_slice(&body).unwrap();
+        assert_eq!(observer_workbench.items.len(), 1);
+        assert_eq!(
+            observer_workbench.items[0].kind,
+            crate::workbench::WorkbenchItemKind::Message
+        );
 
         let acknowledged = service
             .clone()

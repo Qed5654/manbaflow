@@ -187,6 +187,23 @@ pub(crate) fn planner_prompt(demand: &str, state: &OrganizationState) -> String 
     )
 }
 
+pub(crate) fn draft_revision_prompt(
+    flow: &Flow,
+    guidance: &str,
+    state: &OrganizationState,
+) -> Result<String> {
+    let current = serde_json::to_string_pretty(&flow_to_plan(flow))?;
+    Ok(format!(
+        "{}\n\n\
+         This is a revision of an unapproved draft. Return a complete replacement PlanDraft.\n\
+         Keep useful parts of the current draft, but follow the requester's feedback.\n\
+         Do not assign people. Return only data matching the supplied JSON schema.\n\n\
+         Current draft:\n{current}\n\nRequester's feedback:\n{}",
+        planner_prompt(&flow.demand.summary, state),
+        guidance.trim()
+    ))
+}
+
 fn local_revision(flow: &Flow, change: &str) -> PlanDraft {
     let mut plan = flow_to_plan(flow);
     plan.prd.summary = format!("{}\n\nChange request: {}", plan.prd.summary, change.trim());

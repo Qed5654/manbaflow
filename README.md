@@ -841,6 +841,7 @@ relay --data-dir /var/lib/relay ops migrate-postgres
 | `/scim/v2/{ServiceProviderConfig,ResourceTypes,Schemas}` | SCIM 服务能力发现 |
 | `GET /metrics` | 需要 Dashboard 权限的 Prometheus 指标 |
 | `GET /api/v1/me` | 查看 Token 对应 Principal |
+| `GET /api/v1/me/readiness` | 查看当前用户的仓库、执行 Agent、凭据和规划模型就绪度 |
 | `GET /api/v1/organization` | 查看当前 Tenant 与 Organization |
 | `GET/POST /api/v1/teams` | 查看团队，或由组织管理员创建团队 |
 | `GET/POST /api/v1/principals` | 查看成员，或由组织管理员注册远程 Human/Agent |
@@ -853,17 +854,22 @@ relay --data-dir /var/lib/relay ops migrate-postgres
 | `POST /api/v1/me/time-off` | 登记本人不可用区间并重排相关 Flow |
 | `POST /api/v1/me/time-off/:id/cancel` | 取消本人不可用区间并恢复相关排期 |
 | `GET /api/v1/dashboard` | Human 查看组织 Flow、风险、Action Queue 和任务聚合快照 |
+| `GET /api/v1/workbench` | 查看按当前身份聚合的待办、进度与可执行动作 |
 | `GET /api/v1/inbox` | 查看本人 Assignment |
 | `GET /api/v1/messages` | 查看本人收到的 Flow 指令与待确认回执 |
 | `GET /api/v1/notifications/{endpoints,deliveries}` | Human 查看通知配置与 Outbox 健康度 |
 | `POST /api/v1/notifications/dispatch` | Human 立即投递 Outbox 或强制重试失败记录 |
 | `GET /api/v1/escalations` | 查看本人 Tower Calls |
 | `POST /api/v1/flows/:id/approve` | Demand Requester 批准 Flow |
+| `PUT /api/v1/flows/:id/draft` | Requester 编辑未批准的 PRD 与任务图并重新校验排期 |
+| `POST /api/v1/flows/:id/replan` | Requester 为未批准的 Flow 发起模型重新生成 |
+| `GET /api/v1/flows/:id/deliveries` | Flow 参与者查看任务交付、执行批次与 Artifact |
 | `GET/POST /api/v1/flows/:id/changes` | 查看变更历史，或生成追加任务和工期影响预览 |
 | `POST /api/v1/flow-changes/:id/{approve,reject}` | Requester 批准或驳回变更；批准前不改正式 DAG |
 | `GET/POST /api/v1/flows/:id/messages` | 读取有权查看的对话或向团队、Human、Agent 发送消息 |
 | `POST /api/v1/messages/:id/ack` | 接收人或 Personal Agent 的 Human Owner 确认回执 |
 | `POST /api/v1/tasks/:id/{accept,start,heartbeat,block,evidence,submit,complete}` | 推进本人任务 |
+| `POST /api/v1/tasks/:id/request-revision` | Demand Requester 退回已提交的交付并要求新证据 |
 | `POST /api/v1/tasks/:id/negotiate` | Assignment 成员协商工时并触发整条 Flow 重排 |
 | `GET /api/v1/tasks/:id/reassignment-candidates` | Requester 查看满足能力和 Human 约束的改派候选人 |
 | `POST /api/v1/tasks/:id/reassign` | Requester 改派 Owner/Copilot 并重新计算 Flow ETA |

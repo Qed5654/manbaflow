@@ -41,6 +41,23 @@ async function request(path, options = {}) {
   return response.json();
 }
 
+async function requestBlob(path) {
+  const headers = new Headers();
+  if (auth.token) headers.set("Authorization", `Bearer ${auth.token}`);
+  const response = await fetch(`${BASE}${path}`, { headers });
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const body = await response.json();
+      if (body.error) detail = body.error;
+    } catch {
+      /* 非 JSON 响应就用状态码 */
+    }
+    throw new ApiError(detail, response.status);
+  }
+  return response.blob();
+}
+
 const get = (path) => request(path);
 const post = (path, body) =>
   request(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
@@ -48,6 +65,9 @@ const post = (path, body) =>
 export const api = {
   authMethods: () => get("/auth/methods"),
   me: () => get("/me"),
+  meContext: () => get("/me/context"),
+  readiness: () => get("/me/readiness"),
+  workbench: () => get("/workbench"),
   organization: () => get("/organization"),
   dashboard: () => get("/dashboard"),
   principals: () => get("/principals"),
@@ -60,8 +80,22 @@ export const api = {
 
   createDemand: (payload) => post("/demands", payload),
   planningRequests: () => get("/planning-requests"),
+  planningRequest: async (id) => {
+    const requests = await get("/planning-requests");
+    const request = requests.find((item) => item.id === id);
+    if (!request) throw new ApiError("找不到这条需求的生成记录", 404);
+    return request;
+  },
   failPlanning: (id, reason) => post(`/planning-requests/${encodeURIComponent(id)}/fail`, { reason }),
   flow: (id) => get(`/flows/${encodeURIComponent(id)}`),
+  updateDraft: (id, payload) =>
+    request(`/flows/${encodeURIComponent(id)}/draft`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  replanFlow: (id, payload) => post(`/flows/${encodeURIComponent(id)}/replan`, payload),
+  flowDeliveries: (id) => get(`/flows/${encodeURIComponent(id)}/deliveries`),
+  flows: () => get("/flows"),
   flowMessages: (id) => get(`/flows/${encodeURIComponent(id)}/messages`),
   postMessage: (id, payload) => post(`/flows/${encodeURIComponent(id)}/messages`, payload),
   ackMessage: (id) => post(`/messages/${encodeURIComponent(id)}/ack`),
@@ -71,12 +105,17 @@ export const api = {
   inbox: () => get("/inbox"),
   taskAction: (taskId, action) => post(`/tasks/${encodeURIComponent(taskId)}/${action}`),
   submitTask: (taskId) => post(`/tasks/${encodeURIComponent(taskId)}/submit`),
+  completeTask: (taskId) => post(`/tasks/${encodeURIComponent(taskId)}/complete`),
+  requestTaskRevision: (taskId, payload) =>
+    post(`/tasks/${encodeURIComponent(taskId)}/request-revision`, payload),
+  addEvidence: (taskId, payload) => post(`/tasks/${encodeURIComponent(taskId)}/evidence`, payload),
   reassignTask: (taskId, payload) => post(`/tasks/${encodeURIComponent(taskId)}/reassign`, payload),
   reassignCandidates: (taskId) => get(`/tasks/${encodeURIComponent(taskId)}/reassignment-candidates`),
   blockTask: (taskId, payload) => post(`/tasks/${encodeURIComponent(taskId)}/block`, payload),
   authorizeFlight: (taskId, payload) =>
     post(`/tasks/${encodeURIComponent(taskId)}/flight-leases`, payload),
   recoverFlight: (id, payload) => post(`/flight-leases/${encodeURIComponent(id)}/recover`, payload),
+  artifactContent: (id) => requestBlob(`/artifacts/${encodeURIComponent(id)}/content`),
 
   myProvider: () => get("/me/model-provider"),
   setMyProvider: (payload) => request("/me/model-provider", { method: "PUT", body: JSON.stringify(payload) }),

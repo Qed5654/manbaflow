@@ -2049,6 +2049,8 @@ printf '%s\n' '{"thread_id":"execute-thread"}'
             },
             status: TaskStatus::Assigned,
             blocker: None,
+            review_feedback: None,
+            revision_requested_at: None,
             last_heartbeat: None,
             evidence: vec![],
             external_artifacts: vec![],

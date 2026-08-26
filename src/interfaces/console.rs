@@ -2,10 +2,11 @@ use axum::http::{HeaderValue, header};
 use axum::response::{Html, IntoResponse, Response};
 
 // 前端产物由 frontend/ 下的 Vite 构建产出，文件名固定（见 vite.config.js），
-// 所以这里仍然是两个 include_str!，不需要目录级嵌入。
+// 所以这里使用固定的 include_str!，不需要目录级嵌入。
 // 产物提交进仓库：这样没装 Node 的人也能直接 cargo build。
 const HTML: &str = include_str!("web/index.html");
 const JS: &str = include_str!("web/assets/app.js");
+const CSS: &str = include_str!("web/assets/app.css");
 
 pub async fn index() -> Response {
     secured(Html(HTML).into_response(), "text/html; charset=utf-8")
@@ -13,6 +14,10 @@ pub async fn index() -> Response {
 
 pub async fn script() -> Response {
     secured(JS.into_response(), "text/javascript; charset=utf-8")
+}
+
+pub async fn stylesheet() -> Response {
+    secured(CSS.into_response(), "text/css; charset=utf-8")
 }
 
 fn secured(mut response: Response, content_type: &'static str) -> Response {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { App, Avatar, Button, Card, Empty, Form, Input, List, Select, Space, Tag, Typography } from "antd";
+import { Alert, App, Avatar, Button, Card, Empty, Form, Input, List, Select, Space, Tag, Typography } from "antd";
 import { RobotOutlined, UserOutlined } from "@ant-design/icons";
 
 import { api } from "../api.js";
@@ -21,6 +21,7 @@ export default function Conversation({ flowId, tasks = [], onChanged }) {
   const { message: toast } = App.useApp();
   const [messages, setMessages] = useState([]);
   const [participants, setParticipants] = useState([]);
+  const [loadError, setLoadError] = useState("");
   const [busy, setBusy] = useState(false);
   const [form] = Form.useForm();
 
@@ -32,8 +33,9 @@ export default function Conversation({ flowId, tasks = [], onChanged }) {
       ]);
       setMessages(thread);
       setParticipants(principals);
-    } catch {
-      /* 没有权限或线程为空时静默：对话区不该挡住页面其余部分 */
+      setLoadError("");
+    } catch (err) {
+      setLoadError(err.message);
     }
   }
 
@@ -67,9 +69,20 @@ export default function Conversation({ flowId, tasks = [], onChanged }) {
   return (
     <Card size="small" title="对话" style={{ marginTop: 16 }}>
       <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
-        执行器开工前会读取这条线程。在这里补充要求后，回到上面的任务点「让 Agent 开工」，
+        执行器开工前会读取这条线程。在这里补充要求后，回到上面的任务点「交给 Agent」，
         新一轮执行就会带着这些消息跑。
       </Typography.Paragraph>
+
+      {loadError && (
+        <Alert
+          type="warning"
+          showIcon
+          message="对话暂时无法加载"
+          description={loadError}
+          action={<Button onClick={load}>重试</Button>}
+          style={{ marginBottom: 12 }}
+        />
+      )}
 
       {messages.length === 0 ? (
         <Empty description="还没有消息" image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -89,8 +102,12 @@ export default function Conversation({ flowId, tasks = [], onChanged }) {
                           key="ack"
                           size="small"
                           onClick={async () => {
-                            await api.ackMessage(item.id);
-                            load();
+                            try {
+                              await api.ackMessage(item.id);
+                              load();
+                            } catch (err) {
+                              toast.error(err.message);
+                            }
                           }}
                         >
                           确认收到
@@ -110,7 +127,11 @@ export default function Conversation({ flowId, tasks = [], onChanged }) {
                     <Space size={6}>
                       <span>{item.sender_name}</span>
                       <Tag color={kind.color}>{kind.text}</Tag>
-                      {item.task_id && <Tag>{item.task_id}</Tag>}
+                      {item.task_id && (
+                        <Tag>
+                          {tasks.find((task) => task.id === item.task_id)?.title || "关联任务"}
+                        </Tag>
+                      )}
                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                         {new Date(item.created_at).toLocaleString("zh-CN")}
                       </Typography.Text>
@@ -158,12 +179,16 @@ export default function Conversation({ flowId, tasks = [], onChanged }) {
               options={tasks.map((task) => ({ value: task.id, label: task.title }))}
             />
           </Form.Item>
-          <Form.Item name="recipients" noStyle>
+          <Form.Item
+            name="recipients"
+            style={{ marginBottom: 0 }}
+            rules={[{ required: true, message: "请选择至少一名接收人" }]}
+          >
             <Select
               mode="multiple"
               allowClear
               style={{ minWidth: 220 }}
-              placeholder="发给谁（可选）"
+              placeholder="选择接收人"
               options={participants.map((p) => ({
                 value: p.name,
                 label: `${p.name}（${p.kind === "agent" ? "Agent" : "人"}）`,

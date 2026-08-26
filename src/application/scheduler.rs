@@ -169,6 +169,8 @@ pub fn schedule(
             estimate: estimates[&draft.key].clone(),
             status: TaskStatus::Proposed,
             blocker: None,
+            review_feedback: None,
+            revision_requested_at: None,
             last_heartbeat: None,
             evidence: Vec::new(),
             external_artifacts: Vec::new(),

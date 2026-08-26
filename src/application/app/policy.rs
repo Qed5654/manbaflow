@@ -1,10 +1,43 @@
 use super::RelayApp;
+use super::authority::Permission;
 use crate::domain::{
     AssignmentTarget, Flow, FlowMessage, Principal, PrincipalKind, TargetKind, Task, TaskStatus,
 };
 use crate::error::{RelayError, Result};
 
 impl RelayApp {
+    pub fn authorize_flow_read(&self, flow_id: &str, actor: &str) -> Result<()> {
+        let flow = self.state.flow(flow_id)?;
+        let principal = self.state.principal(actor)?;
+        if self.principal_has_flow_access(flow, principal)
+            || self
+                .ensure_permission(&principal.id, Permission::DashboardRead)
+                .is_ok()
+        {
+            Ok(())
+        } else {
+            Err(RelayError::PermissionDenied(format!(
+                "{} cannot access flow {}",
+                principal.name, flow.id
+            )))
+        }
+    }
+
+    pub fn visible_flows(&self, actor: &str) -> Result<Vec<&Flow>> {
+        let principal = self.state.principal(actor)?;
+        let can_view_all = self
+            .ensure_permission(&principal.id, Permission::DashboardRead)
+            .is_ok();
+        let mut flows = self
+            .state
+            .flows
+            .values()
+            .filter(|flow| can_view_all || self.principal_has_flow_access(flow, principal))
+            .collect::<Vec<_>>();
+        flows.sort_by_key(|flow| std::cmp::Reverse(flow.created_at));
+        Ok(flows)
+    }
+
     pub(super) fn principal_has_flow_access(&self, flow: &Flow, principal: &Principal) -> bool {
         self.principal_is_flow_participant(flow, principal)
             || self.state.messages.values().any(|message| {

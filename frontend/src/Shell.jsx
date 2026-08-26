@@ -1,16 +1,26 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { Layout, Menu, Button, Space, Typography, Spin } from "antd";
 import {
-  DashboardOutlined,
-  DatabaseOutlined,
-  PlusCircleOutlined,
-  CheckSquareOutlined,
+  Avatar,
+  Button,
+  Drawer,
+  Dropdown,
+  Grid,
+  Layout,
+  Menu,
+  Space,
+  Spin,
+  Tooltip,
+  Typography,
+} from "antd";
+import {
+  AppstoreOutlined,
+  LogoutOutlined,
+  MenuOutlined,
   NodeIndexOutlined,
-  RocketOutlined,
-  RobotOutlined,
-  KeyOutlined,
-  InboxOutlined,
+  PlusOutlined,
+  SettingOutlined,
+  UserOutlined,
 } from "@ant-design/icons";
 
 import { api, auth } from "./api.js";
@@ -18,30 +28,20 @@ import LoginDialog from "./LoginDialog.jsx";
 
 const { Sider, Header, Content } = Layout;
 
-const NAV = [
-  { key: "overview", icon: <DashboardOutlined />, label: "概览" },
-  { key: "inbox", icon: <InboxOutlined />, label: "我的任务" },
-  { key: "repositories", icon: <DatabaseOutlined />, label: "代码仓库" },
-  { key: "demands/new", icon: <PlusCircleOutlined />, label: "提交需求" },
-  { key: "approvals", icon: <CheckSquareOutlined />, label: "待确认" },
-  { key: "flows", icon: <NodeIndexOutlined />, label: "进行中" },
-  { key: "flights", icon: <RocketOutlined />, label: "执行与交付" },
-  { key: "agents", icon: <RobotOutlined />, label: "执行器" },
-  { key: "settings/model", icon: <KeyOutlined />, label: "模型配置" },
-];
-
 export default function Shell() {
   const location = useLocation();
   const navigate = useNavigate();
-  const [identity, setIdentity] = useState(null);
+  const screens = Grid.useBreakpoint();
+  const desktop = screens.lg !== false;
+  const [context, setContext] = useState(null);
   const [checking, setChecking] = useState(true);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   async function probe() {
     try {
-      const me = await api.me();
-      setIdentity(me);
+      setContext(await api.meContext());
     } catch {
-      setIdentity(null);
+      setContext(null);
     } finally {
       setChecking(false);
     }
@@ -51,77 +51,111 @@ export default function Shell() {
     probe();
   }, []);
 
-  const selected = NAV.find((item) => location.pathname.startsWith(`/${item.key}`))?.key || "overview";
+  const nav = useMemo(() => {
+    if (!context) return [];
+    const items = [
+      { key: "workbench", icon: <AppstoreOutlined />, label: "工作台" },
+      { key: "flows", icon: <NodeIndexOutlined />, label: "需求" },
+    ];
+    if (context.capabilities.can_manage_system) {
+      items.push({ key: "admin", icon: <SettingOutlined />, label: "管理" });
+    }
+    return items;
+  }, [context]);
+
+  const selected = location.pathname.startsWith("/admin")
+    ? "admin"
+    : location.pathname.startsWith("/flows") || location.pathname.startsWith("/planning")
+      ? "flows"
+      : location.pathname.startsWith("/workbench")
+        ? "workbench"
+        : "";
 
   if (checking) {
-    return (
-      <div style={{ display: "grid", placeItems: "center", height: "100vh" }}>
-        <Spin size="large" />
-      </div>
-    );
+    return <div className="app-loading"><Spin size="large" /></div>;
+  }
+  if (!context) return <LoginDialog onSignedIn={probe} />;
+
+  async function signOut() {
+    await api.logout();
+    auth.token = "";
+    setContext(null);
+    navigate("/workbench");
   }
 
-  if (!identity) return <LoginDialog onSignedIn={probe} />;
+  const navigation = (
+    <div className="app-navigation">
+      <Link className="app-brand" to="/workbench" onClick={() => setMenuOpen(false)}>
+        <span className="app-mark">R</span>
+        <Typography.Text strong>Relay</Typography.Text>
+      </Link>
+      <Menu
+        mode="inline"
+        selectedKeys={[selected]}
+        items={nav.map((item) => ({
+          ...item,
+          label: <Link to={`/${item.key}`} onClick={() => setMenuOpen(false)}>{item.label}</Link>,
+        }))}
+      />
+    </div>
+  );
 
   return (
-    <Layout style={{ minHeight: "100vh" }}>
-      <Sider theme="light" width={220} style={{ borderRight: "1px solid #f0f0f0" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "18px 20px" }}>
-          <div
-            style={{
-              width: 30,
-              height: 30,
-              display: "grid",
-              placeItems: "center",
-              borderRadius: 8,
-              background: "#4f46e5",
-              color: "#fff",
-              fontWeight: 700,
-            }}
-          >
-            R
-          </div>
-          <Typography.Text strong>Relay</Typography.Text>
-        </div>
-        <Menu
-          mode="inline"
-          selectedKeys={[selected]}
-          style={{ borderInlineEnd: 0 }}
-          items={NAV.map((item) => ({
-            key: item.key,
-            icon: item.icon,
-            label: <Link to={`/${item.key}`}>{item.label}</Link>,
-          }))}
-        />
-      </Sider>
-      <Layout>
-        <Header
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "flex-end",
-            gap: 12,
-            padding: "0 28px",
-            background: "#fff",
-            borderBottom: "1px solid #f0f0f0",
-          }}
+    <Layout className="app-layout">
+      {desktop ? (
+        <Sider theme="light" width={216} className="app-sider">{navigation}</Sider>
+      ) : (
+        <Drawer
+          placement="left"
+          width={216}
+          open={menuOpen}
+          onClose={() => setMenuOpen(false)}
+          closable={false}
+          styles={{ body: { padding: 0 } }}
         >
-          <Space>
-            <Typography.Text type="secondary">{identity.name}</Typography.Text>
-            <Button
-              onClick={async () => {
-                await api.logout();
-                auth.token = "";
-                setIdentity(null);
-                navigate("/overview");
+          {navigation}
+        </Drawer>
+      )}
+      <Layout>
+        <Header className="app-header">
+          <div>
+            {!desktop && (
+              <Tooltip title="打开导航">
+                <Button
+                  type="text"
+                  aria-label="打开导航"
+                  icon={<MenuOutlined />}
+                  onClick={() => setMenuOpen(true)}
+                />
+              </Tooltip>
+            )}
+          </div>
+          <Space size={12}>
+            {context.capabilities.can_create_demand && (
+              <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate("/demands/new")}>
+                新建需求
+              </Button>
+            )}
+            <Dropdown
+              trigger={["click"]}
+              menu={{
+                items: [
+                  { key: "model", icon: <SettingOutlined />, label: "模型配置" },
+                  { type: "divider" },
+                  { key: "logout", icon: <LogoutOutlined />, label: "退出" },
+                ],
+                onClick: ({ key }) => (key === "logout" ? signOut() : navigate("/settings/model")),
               }}
             >
-              退出
-            </Button>
+              <Button type="text" className="account-button">
+                <Avatar size={26} icon={<UserOutlined />} />
+                <span>{context.principal.name}</span>
+              </Button>
+            </Dropdown>
           </Space>
         </Header>
-        <Content style={{ padding: "24px 28px 64px", background: "#f7f8fa" }}>
-          <Outlet context={{ identity }} />
+        <Content className="app-content">
+          <Outlet context={{ identity: context.principal, context, refreshContext: probe }} />
         </Content>
       </Layout>
     </Layout>

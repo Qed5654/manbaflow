@@ -482,6 +482,31 @@ impl OrganizationState {
             }
             DomainEvent::DemandCreated { .. } => {}
             DomainEvent::PlanGenerated { flow } => {
+                if flow.status != FlowStatus::Draft {
+                    return Err(RelayError::Validation(format!(
+                        "generated flow {} must be a draft",
+                        flow.id
+                    )));
+                }
+                if self.flows.get(&flow.id).is_some_and(|existing| {
+                    existing.demand.id != flow.demand.id
+                        || existing.demand.flow_id != flow.demand.flow_id
+                }) {
+                    return Err(RelayError::Validation(format!(
+                        "generated flow {} changed its demand identity",
+                        flow.id
+                    )));
+                }
+                if self
+                    .flows
+                    .get(&flow.id)
+                    .is_some_and(|existing| existing.status != FlowStatus::Draft)
+                {
+                    return Err(RelayError::InvalidTransition(format!(
+                        "cannot replace non-draft flow {}",
+                        flow.id
+                    )));
+                }
                 self.flows.insert(flow.id.clone(), flow.clone());
             }
             DomainEvent::FlowApproved {
@@ -782,6 +807,24 @@ impl OrganizationState {
                 let task = self.task_mut(flow_id, task_id)?;
                 task.status = TaskStatus::Submitted;
                 task.last_heartbeat = Some(*at);
+            }
+            DomainEvent::TaskRevisionRequested {
+                flow_id,
+                task_id,
+                feedback,
+                at,
+                ..
+            } => {
+                let task = self.task_mut(flow_id, task_id)?;
+                if task.status != TaskStatus::Submitted {
+                    return Err(RelayError::InvalidTransition(format!(
+                        "task {} is {:?}, expected submitted",
+                        task.id, task.status
+                    )));
+                }
+                task.status = TaskStatus::InProgress;
+                task.review_feedback = Some(feedback.clone());
+                task.revision_requested_at = Some(*at);
             }
             DomainEvent::TaskCompleted {
                 flow_id,

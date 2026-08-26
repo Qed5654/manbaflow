@@ -263,7 +263,7 @@ fn is_system_actor(actor: &str) -> bool {
     actor == "admin" || actor.starts_with("tower://")
 }
 
-fn role_allows(role: OrganizationRole, permission: Permission) -> bool {
+pub(crate) fn role_allows(role: OrganizationRole, permission: Permission) -> bool {
     match role {
         OrganizationRole::TenantAdmin => true,
         OrganizationRole::OrganizationAdmin => true,

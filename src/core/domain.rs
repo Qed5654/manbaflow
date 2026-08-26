@@ -588,6 +588,10 @@ pub struct Task {
     pub estimate: Estimate,
     pub status: TaskStatus,
     pub blocker: Option<String>,
+    #[serde(default)]
+    pub review_feedback: Option<String>,
+    #[serde(default)]
+    pub revision_requested_at: Option<DateTime<Utc>>,
     pub last_heartbeat: Option<DateTime<Utc>>,
     pub evidence: Vec<Evidence>,
     #[serde(default)]

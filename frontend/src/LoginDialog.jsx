@@ -35,7 +35,7 @@ export default function LoginDialog({ onSignedIn }) {
 
   return (
     <div style={{ display: "grid", placeItems: "center", minHeight: "100vh", background: "#f7f8fa" }}>
-      <Card style={{ width: 380 }} styles={{ body: { padding: 28 } }}>
+      <Card style={{ width: "min(380px, calc(100vw - 28px))" }} styles={{ body: { padding: 28 } }}>
         <Typography.Title level={4} style={{ marginTop: 0 }}>
           进入 Relay
         </Typography.Title>
